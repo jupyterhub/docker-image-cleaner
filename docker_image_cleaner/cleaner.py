@@ -100,7 +100,16 @@ def uncordon(kube, node):
 
 @contextmanager
 def cordoned(kube, node):
-    """Context manager for cordoning a node"""
+    """
+    Context manager for cordoning a node
+
+    A node that is already cordoned, e.g. by an admin, is left as it is.
+    """
+    if kube.read_node(node).spec.unschedulable:
+        logging.info(f"Node {node} is already cordoned, leaving it cordoned")
+        yield
+        return
+
     try:
         cordon(kube, node)
         yield
@@ -122,9 +131,8 @@ def main():
         # verify that we can talk to the node
         node_info = kube.read_node(node)
         # recover from possible crash!
-        if node_info.spec.unschedulable and node_info.metadata.annotations.get(
-            annotation_key
-        ):
+        annotations = node_info.metadata.annotations or {}
+        if node_info.spec.unschedulable and annotations.get(annotation_key):
             logging.warning(
                 f"Node {node} still cordoned, possibly leftover from earlier crash of image-cleaner"
             )
