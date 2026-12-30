@@ -13,6 +13,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from functools import partial
+from stat import S_ISDIR
 
 import docker
 import requests
@@ -28,18 +29,30 @@ GB = 2**30
 def get_absolute_size(path):
     """
     Directory size in gigabytes
+
+    Measures allocated disk space, like `du -s`:
+    symlinks are not followed, hard-linked files are counted once,
+    and sizes are based on allocated blocks rather than file length.
     """
     # first, check permissions, existence of path with os.listdir
     # os.walk returns an empty list if it doesn't find anything
     os.listdir(path)
-    total = 0
+    # st_blocks is always in units of 512 bytes
+    total = os.stat(path).st_blocks * 512
+    seen_hardlinks = set()
     for dirpath, dirnames, filenames in os.walk(path):
-        for fname in filenames:
-            f = os.path.join(dirpath, fname)
-            # some files are links, skip them as they don't use
-            # up additional space
-            if os.path.isfile(f):
-                total += os.path.getsize(f)
+        for name in dirnames + filenames:
+            try:
+                stat = os.lstat(os.path.join(dirpath, name))
+            except FileNotFoundError:
+                # docker may delete files while we are looking
+                continue
+            if stat.st_nlink > 1 and not S_ISDIR(stat.st_mode):
+                inode = (stat.st_dev, stat.st_ino)
+                if inode in seen_hardlinks:
+                    continue
+                seen_hardlinks.add(inode)
+            total += stat.st_blocks * 512
 
     return total / GB
 

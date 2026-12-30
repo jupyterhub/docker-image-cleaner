@@ -1,4 +1,5 @@
 import os
+import subprocess
 from pathlib import Path
 from unittest import mock
 
@@ -95,13 +96,61 @@ def test_get_absolute_size(tmpdir):
     def get_used():
         return cleaner.get_absolute_size(str(test_path))
 
-    assert get_used() == 0
+    # only the directory itself
+    assert get_used() < 0.001
     # add a 1GB file
     _make_file(test_path.join("1gb"), 1024)
     assert 0.9 < get_used() < 1.1
     # add another 1GB file
     _make_file(test_path.join("1gb.2"), 1024)
     assert 1.9 < get_used() < 2.2
+
+
+def _du(path):
+    """Size of path in GB according to du"""
+    out = subprocess.check_output(["du", "-s", "-k", str(path)], text=True)
+    return int(out.split()[0]) * 1024 / cleaner.GB
+
+
+@pytest.mark.parametrize("kind", ["plain", "hardlink", "symlink", "sparse", "subdir"])
+def test_get_absolute_size_matches_du(tmp_path, kind):
+    outside = _make_file(tmp_path / "outside", 10)
+    test_path = tmp_path / "test"
+    test_path.mkdir()
+    original = _make_file(test_path / "file", 10)
+    if kind == "hardlink":
+        os.link(original, test_path / "link")
+    elif kind == "symlink":
+        os.symlink(original, test_path / "link")
+        os.symlink(outside, test_path / "link-outside")
+        os.symlink(tmp_path / "missing", test_path / "link-broken")
+    elif kind == "sparse":
+        with open(test_path / "sparse", "wb") as f:
+            f.truncate(10 * 2**20)
+    elif kind == "subdir":
+        (test_path / "a" / "b").mkdir(parents=True)
+        _make_file(test_path / "a" / "b" / "file", 10)
+    # make sure blocks are allocated before measuring
+    os.sync()
+
+    assert cleaner.get_absolute_size(test_path) == pytest.approx(_du(test_path))
+
+
+def test_get_absolute_size_file_deleted(tmp_path):
+    """Files deleted while measuring are ignored"""
+    _make_file(tmp_path / "kept", 1)
+    deleted = _make_file(tmp_path / "deleted", 1)
+    os.sync()
+    walk = os.walk
+
+    def walk_then_delete(path):
+        for entry in walk(path):
+            deleted.unlink()
+            yield entry
+
+    with mock.patch("os.walk", walk_then_delete):
+        used = cleaner.get_absolute_size(tmp_path)
+    assert used == pytest.approx(_du(tmp_path))
 
 
 def test_clean_nothing(dind, dind_dir, absolute_threshold, sleep_stops):
@@ -112,12 +161,12 @@ def test_clean_nothing(dind, dind_dir, absolute_threshold, sleep_stops):
     # expect no images and then pull one to check it won't get cleaned
     assert _get_image_tags(dind) == []
     assert _get_dangling_image_layer_ids(dind) == []
-    assert 0.1 > cleaner.get_absolute_size(dind_dir)
+    assert 0.05 > cleaner.get_absolute_size(dind_dir)
 
     dind.images.pull("ubuntu:22.04")
     before_clean = _get_image_tags(dind)
     assert before_clean == ["ubuntu:22.04"]
-    assert cleaner.get_absolute_size(dind_dir) > 0.1
+    assert cleaner.get_absolute_size(dind_dir) > 0.05
 
     with (
         mock.patch.dict(
@@ -129,7 +178,7 @@ def test_clean_nothing(dind, dind_dir, absolute_threshold, sleep_stops):
 
     # expect to not delete pre-existing image
     assert _get_image_tags(dind) == before_clean
-    assert cleaner.get_absolute_size(dind_dir) > 0.1
+    assert cleaner.get_absolute_size(dind_dir) > 0.05
 
 
 def test_clean_dangling(dind, dind_dir, absolute_threshold, sleep_stops):
@@ -138,10 +187,10 @@ def test_clean_dangling(dind, dind_dir, absolute_threshold, sleep_stops):
     cleaner with a high enough threshold for the pulled image not be cleaned
     after the dangling image layers was cleaned.
     """
-    assert 0.1 > cleaner.get_absolute_size(dind_dir)
+    assert 0.05 > cleaner.get_absolute_size(dind_dir)
 
     dind.images.pull("ubuntu:22.04")
-    assert 1 > cleaner.get_absolute_size(dind_dir) > 0.1
+    assert 1 > cleaner.get_absolute_size(dind_dir) > 0.05
 
     initial_tags = _get_image_tags(dind)
 
@@ -164,7 +213,7 @@ def test_clean_dangling(dind, dind_dir, absolute_threshold, sleep_stops):
     # expect to not delete pre-existing image, but the new dangling image layers
     assert _get_image_tags(dind) == initial_tags
     assert len(_get_dangling_image_layer_ids(dind)) == 0
-    assert 1 > cleaner.get_absolute_size(dind_dir) > 0.1
+    assert 1 > cleaner.get_absolute_size(dind_dir) > 0.05
 
 
 def test_clean_all(dind, dind_dir, absolute_threshold, sleep_stops):
@@ -174,7 +223,7 @@ def test_clean_all(dind, dind_dir, absolute_threshold, sleep_stops):
     as well.
     """
     dind.images.pull("ubuntu:22.04")
-    assert 1 > cleaner.get_absolute_size(dind_dir) > 0.1
+    assert 1 > cleaner.get_absolute_size(dind_dir) > 0.05
 
     initial_tags = _get_image_tags(dind)
 
@@ -182,7 +231,7 @@ def test_clean_all(dind, dind_dir, absolute_threshold, sleep_stops):
     assert len(_get_dangling_image_layer_ids(dind)) == 0
     _build_image(dind, tag="test:dangling", size_mb=100, fail=1)
     assert len(_get_dangling_image_layer_ids(dind)) > 0
-    assert 0.1 < cleaner.get_absolute_size(dind_dir) < 1
+    assert 0.05 < cleaner.get_absolute_size(dind_dir) < 1
 
     _build_image(dind, tag="test:too-large", size_mb=500, fail=0)
     assert len(_get_image_tags(dind)) > len(initial_tags)
@@ -202,7 +251,7 @@ def test_clean_all(dind, dind_dir, absolute_threshold, sleep_stops):
 
     # ... and new too large image, but also the pre-existing image because
     # everything goes at this point
-    assert 0.1 > cleaner.get_absolute_size(dind_dir)
+    assert 0.05 > cleaner.get_absolute_size(dind_dir)
     assert _get_image_tags(dind) == []
 
 
