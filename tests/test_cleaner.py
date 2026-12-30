@@ -209,3 +209,28 @@ def test_clean_all(dind, dind_dir, absolute_threshold, sleep_stops):
 def test_get_absolute_size_no_such_dir(tmpdir):
     with pytest.raises(FileNotFoundError):
         cleaner.get_absolute_size(tmpdir.join("nosuchdir"))
+
+
+@pytest.mark.parametrize("already_cordoned", [None, False, True])
+def test_cordoned(already_cordoned):
+    kube = mock.Mock()
+    kube.read_node.return_value.spec.unschedulable = already_cordoned
+
+    def patched():
+        return [
+            call.args[1]["spec"]["unschedulable"]
+            for call in kube.patch_node.call_args_list
+        ]
+
+    with cleaner.cordoned(kube, "node"):
+        # nodes cordoned by someone else are not modified
+        assert patched() == ([] if already_cordoned else [True])
+    assert patched() == ([] if already_cordoned else [True, False])
+
+
+def test_cordoned_uncordons_on_error():
+    kube = mock.Mock()
+    kube.read_node.return_value.spec.unschedulable = None
+    with pytest.raises(RuntimeError), cleaner.cordoned(kube, "node"):
+        raise RuntimeError("prune failed")
+    assert kube.patch_node.call_args.args[1]["spec"]["unschedulable"] is False
